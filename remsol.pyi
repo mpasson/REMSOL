@@ -255,14 +255,20 @@ class MultiLayer:
         | ``Outgoing``   | ``Outgoing``   | Quasi-normal modes (``Im(neff) < 0``)  |
         | ``SemiInfinite``| ``Outgoing``   | One-sided leaky (``Im(neff) > 0``)     |
 
-        The default ``im_range`` adapts to the active boundary conditions:
+        When both ranges are omitted, an adaptive search combines real-axis
+        hints, direct root polishing, and overlapping complex-plane windows.
+        For outgoing-wave problems it covers ``Re(neff)`` down to zero and
+        ``|Im(neff)|`` from approximately ``1`` to ``1e-9`` without tuning.
+
+        If either range is supplied, a single search rectangle is used.  Its
+        missing range defaults according to the active boundary conditions:
 
         * ``SemiInfinite`` + ``SemiInfinite`` → near-real window.
         * Both ``Outgoing`` → lower half-plane ``(-0.15, -1e-3)`` for QNMs.
         * One ``Outgoing`` → upper half-plane ``(1e-3, 0.15)`` for leaky modes.
 
         Args:
-            omega: The angular frequency (real).
+            omega: The vacuum wavevector ``k0 = 2π / wavelength`` (real).
             polarization: The polarization of the mode (TE or TM).
             mode: Zero-based index into the list returned by
                 :meth:`all_complex_neff`, sorted by descending ``Re(neff)``.

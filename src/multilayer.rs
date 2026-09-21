@@ -91,11 +91,9 @@ const MAX_SUBDIVISION_DEPTH: usize = 20;
 /// QNM poles live at `Im(neff) < 0`.  The default search rectangle spans
 /// `(-QNM_IM_DEFAULT_DEPTH, -QNM_IM_DEFAULT_MAX)`, placing the contour entirely in
 /// the lower half-plane and avoiding the real axis where branch-cut artefacts are
-/// worst.  The chosen depth of 0.15 gives a rectangle that is neither too thin
-/// (which causes poor Im-direction sampling) nor too deep (which can produce
-/// spurious winding-number contributions from S-matrix anti-resonances on the
-/// bottom edge).  Users who need to find more strongly or more weakly leaky modes
-/// should pass an explicit `im_range` to `qnm_neff` / `all_qnm_neff`.
+/// worst.  The chosen depth of 0.15 gives the first adaptive rectangle a useful
+/// moderate-loss span. Deeper overlapping rectangles and decade windows extend
+/// the complete adaptive search to `|Im(neff)| = 1`.
 const QNM_IM_DEFAULT_DEPTH: f64 = 0.15;
 
 /// Default upper bound for `Im(neff)` in QNM searches.
@@ -1367,8 +1365,9 @@ impl MultiLayer {
     /// half-plane), positive for leaky (upper half-plane).
     ///
     /// The cascade covers four decades from `1e-1` down to `1e-9`, which is the
-    /// practical floor of the winding-number method. Modes with smaller `|Im|`
-    /// are caught by the real-axis fallback in [`adaptive_solve_complex`].
+    /// practical floor of the winding-number method. Deeper low-Q modes are
+    /// covered by the overlapping broad bands in [`adaptive_solve_complex`].
+    /// Modes with smaller `|Im|` are caught by the real-axis fallback.
     fn im_cascade(sign: f64) -> Vec<(f64, f64)> {
         // (im_min, im_max) in absolute value; sign applied below.
         const DECADES: [(f64, f64); 4] = [(1e-3, 1e-1), (1e-5, 1e-2), (1e-7, 1e-3), (1e-9, 1e-4)];
@@ -1463,8 +1462,34 @@ impl MultiLayer {
     /// typically stays close to the isolated-system Re(neff), so the probe
     /// seeds narrow `re` windows for the complex cascade.
     fn isolated_system_probe(&self, k0: f64, polarization: Polarization) -> Vec<f64> {
-        self.isolated_system()
-            .map_or_else(Vec::new, |isolated| isolated.solve(k0, polarization))
+        let mut probes = self
+            .isolated_system()
+            .map_or_else(Vec::new, |isolated| isolated.solve(k0, polarization));
+
+        // W-type and anti-resonant guides can have higher-index exterior media
+        // separated from the core by low-index barriers. Replacing the exterior
+        // only by the lower original cladding then provides no bound comparison
+        // mode. Add a second comparison system whose exterior index is the
+        // lowest index in the stack, while retaining every finite interior layer.
+        // This is only a source of Re(neff) hints; roots are still accepted solely
+        // by the original structure's characteristic function.
+        if self.layers.len() >= 3 {
+            if let Some(lowest) = self
+                .layers
+                .iter()
+                .min_by(|a, b| a.n.re.partial_cmp(&b.n.re).unwrap_or(Ordering::Equal))
+            {
+                let mut layers = Vec::with_capacity(self.layers.len());
+                layers.push(*lowest);
+                layers.extend_from_slice(&self.layers[1..self.layers.len() - 1]);
+                layers.push(*lowest);
+                probes.extend(MultiLayer::new(layers).solve(k0, polarization));
+            }
+        }
+
+        probes.sort_by(|a, b| b.partial_cmp(a).unwrap_or(Ordering::Equal));
+        probes.dedup_by(|a, b| (*a - *b).abs() < 1e-8);
+        probes
     }
 
     /// Adaptive multi-rectangle complex-mode search.
@@ -1480,8 +1505,9 @@ impl MultiLayer {
     ///   complex cascade and provides the real-axis fallback.
     /// - **Stage B — coarse complex rectangle.** One broad-`Im` rectangle (the
     ///   old default) to catch strongly leaky / strongly lossy modes.
-    /// - **Stage C — `Im` decade cascade.** Four geometrically well-conditioned
-    ///   windows (see [`im_cascade`]) covering `|Im|` from `1e-1` down to `1e-9`.
+    /// - **Stage C — overlapping deep bands plus an `Im` decade cascade.** The
+    ///   combined windows cover `|Im|` from `1` down to `1e-9` while avoiding a
+    ///   single poorly conditioned deep rectangle.
     /// - **Stage C2 - near-real recovery.** For one-sided leakage, search a
     ///   tiny symmetric box around each real-axis hint to recover modes at
     ///   the 1e-9 cascade boundary without widening the broad search.
@@ -1531,8 +1557,10 @@ impl MultiLayer {
             Vec::new()
         };
         let mut re_hints = full_probe.clone();
-        if re_hints.is_empty() && all_lossless && (both_outgoing || one_outgoing) {
-            re_hints = self.isolated_system_probe(k0, polarization);
+        if all_lossless && (both_outgoing || one_outgoing) {
+            re_hints.extend(self.isolated_system_probe(k0, polarization));
+            re_hints.sort_by(|a, b| b.partial_cmp(a).unwrap_or(Ordering::Equal));
+            re_hints.dedup_by(|a, b| (*a - *b).abs() < 1e-8);
         }
         let real_probe = re_hints;
 
@@ -1557,10 +1585,15 @@ impl MultiLayer {
             // QNM: lower half-plane. Stage B (broad) + stage C (cascade).
             // Bounds are negative; order them im_min < im_max.
             im_windows.push((-QNM_IM_DEFAULT_DEPTH, -MIN_IM_LOWER));
+            // Broad, overlapping bands are more reliable than a single decade
+            // box for low-Q poles: a contour that extends much deeper than its
+            // enclosed pole can have cancelling phase excursions.
+            im_windows.extend([(-0.3, -0.1), (-0.6, -0.2), (-1.0, -0.5)]);
             im_windows.extend(Self::im_cascade(-1.0));
         } else if one_outgoing {
             // One-sided leaky: upper half-plane. Stage B (broad) + stage C.
             im_windows.push((MIN_IM_LOWER, QNM_IM_DEFAULT_DEPTH));
+            im_windows.extend([(0.1, 0.3), (0.2, 0.6), (0.5, 1.0)]);
             im_windows.extend(Self::im_cascade(1.0));
         } else {
             // Lossy guided (both physical, lossy material). The mode sits near
@@ -1583,12 +1616,51 @@ impl MultiLayer {
         // (better winding-number conditioning); the broad window catches modes
         // whose Re(neff) is shifted far from the probe (e.g. strongly leaky QNMs).
         let (min_n, max_n) = self.find_minmax_n();
-        let broad_re = (min_n.max(0.0), max_n + 1e-6);
+        // Outgoing modes may lie below either exterior light line, so their
+        // real effective index is not bounded below by the smallest material
+        // index. Search down to zero for outgoing-wave problems.
+        let broad_re = if both_outgoing || one_outgoing {
+            (0.0, max_n + 1e-6)
+        } else {
+            (min_n.max(0.0), max_n + 1e-6)
+        };
         let narrow_re_windows = Self::narrow_re_windows(&real_probe);
         let mut re_windows = narrow_re_windows.clone();
         re_windows.push(broad_re);
 
         let mut roots: Vec<Complex<f64>> = Vec::new();
+
+        // Stage A2: polish directly from real-axis hints. Very high-Q modes can
+        // sit close to a transverse-wavevector branch cut, where a valid zero
+        // does not always produce a reliable net winding on a small rectangle.
+        // Muller polishing from several logarithmic Im offsets provides an
+        // independent recovery path while the characteristic residual and the
+        // proximity to the real hint keep acceptance selective.
+        if both_outgoing || one_outgoing {
+            let im_sign = if both_outgoing { -1.0 } else { 1.0 };
+            const IM_SEEDS: [f64; 5] = [1e-8, 1e-6, 1e-4, 1e-2, 1e-1];
+            for &hint in &real_probe {
+                for &im_seed in &IM_SEEDS {
+                    let initial = Complex::new(hint, im_sign * im_seed) * k0;
+                    if let Some(root) = self.muller_polish(k0, initial, &char_fn) {
+                        let neff = root / k0;
+                        let on_requested_sheet = if both_outgoing {
+                            neff.im < 0.0
+                        } else {
+                            neff.im > 0.0
+                        };
+                        if on_requested_sheet
+                            && (neff.re - hint).abs() <= 0.05
+                            && neff.re >= broad_re.0
+                            && neff.re <= broad_re.1
+                            && neff.im.abs() <= 1.0
+                        {
+                            roots.push(root);
+                        }
+                    }
+                }
+            }
+        }
 
         // Run the im windows in order (broad first, then cascade). For each im
         // window, sub-divide the re windows to keep the aspect ratio bounded.
@@ -1604,9 +1676,15 @@ impl MultiLayer {
             }
             // Target re sub-window width: aspect_ratio * im_width, clamped to
             // [0.05, 0.5] so we don't get absurdly tiny or huge windows.
-            let target_re_width = (TARGET_ASPECT_RATIO * im_width).clamp(0.05, 0.5);
-
-            for (re_lo, re_hi) in &re_windows {
+            for (window_index, (re_lo, re_hi)) in re_windows.iter().enumerate() {
+                // Narrow hint windows need to stay narrow for the smallest Im
+                // decades. A 0.05 floor gives a 500:1 rectangle at Im=1e-4 and
+                // can combine a weak pole with a nearby branch-point excursion.
+                // Retain the wider floor for the final broad fallback window to
+                // keep its cost bounded.
+                let is_broad_window = window_index + 1 == re_windows.len();
+                let min_re_width = if is_broad_window { 0.05 } else { 0.002 };
+                let target_re_width = (TARGET_ASPECT_RATIO * im_width).clamp(min_re_width, 0.5);
                 let mut start = *re_lo;
                 while start < *re_hi {
                     let end = (start + target_re_width).min(*re_hi);
@@ -1659,7 +1737,7 @@ impl MultiLayer {
         // with Im = 0 — unless we are under QNM BCs, where a real root is
         // unphysical. We use `full_probe` (not the isolated-system hints) so we
         // don't emit a spurious real mode from a different structure.
-        if !both_outgoing {
+        if !both_outgoing && roots.is_empty() {
             for &n_re in &full_probe {
                 // Only emit fallback for probes that lie inside one of the re
                 // windows we searched (otherwise we'd resurrect out-of-range
