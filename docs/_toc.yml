@@ -11,4 +11,8 @@ chapters:
       - file: examples/one_sided_qnm
       - file: examples/surface_plasmon
       - file: examples/bloch_surface_wave
+  - file: benchmarks/benchmarks
+    sections:
+      - file: benchmarks/w_guide
+      - file: benchmarks/arrow
   - file: api
