@@ -16,9 +16,8 @@ dependencies = []
 [tool.maturin]
 features = ["pyo3/extension-module"]
 
-[tool.uv]
-package = true
-dev-dependencies = [
+[dependency-groups]
+dev = [
     "jupyter-book>=1.0.3",
     "matplotlib>=3.9.2",
     "nbstripout>=0.7.1",
